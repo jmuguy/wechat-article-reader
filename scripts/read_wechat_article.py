@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """Read a public WeChat Official Account article and export clean Markdown.
 
-Fetch strategy: static-first, with automatic fallback to the local web-access
-CDP proxy (the user's everyday Chrome, which carries login state and defeats
-WeChat's anti-scraping) when a plain HTTP request is blocked. When no proxy is
-available the script exits with code 4 so the calling agent can escalate to a
-browser manually.
+Fetch strategy: static-first, with optional fallback to a local CDP proxy when
+a plain HTTP request is blocked. When no proxy is available the script exits
+with code 4 so Codex can escalate to its Browser or Chrome integration.
 
 Only ``beautifulsoup4`` is required; every network call uses the standard
 library, so the CDP fallback adds no extra dependency. Compatible with
@@ -14,6 +12,7 @@ Python 3.9+.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timedelta, timezone
 import gzip
 import html
 import json
@@ -44,8 +43,10 @@ USER_AGENT = (
     "Chrome/138.0.0.0 Safari/537.36"
 )
 
-# web-access CDP proxy base URL; override with WEB_ACCESS_CDP if it runs elsewhere.
-CDP_PROXY = os.environ.get("WEB_ACCESS_CDP", "http://localhost:3456").rstrip("/")
+# Optional local CDP proxy. Codex browser fallback remains external to this CLI.
+CDP_PROXY = os.environ.get(
+    "WECHAT_ARTICLE_CDP_PROXY", "http://localhost:3456"
+).rstrip("/")
 
 # Text that only appears on WeChat's verification / rate-limit interstitials.
 BLOCK_MARKERS = (
@@ -55,6 +56,9 @@ BLOCK_MARKERS = (
     "去验证",
     "验证一下",
     "系统繁忙",
+    "需要登录",
+    "登录后可查看全文",
+    "扫码登录",
 )
 
 
@@ -71,8 +75,10 @@ class BlockedError(ArticleError):
 # --------------------------------------------------------------------------- #
 def validate_url(url: str) -> str:
     parsed = urlparse(url.strip())
-    if parsed.scheme not in {"http", "https"} or parsed.hostname != "mp.weixin.qq.com":
-        raise ArticleError("只支持 mp.weixin.qq.com 的公众号文章链接。")
+    if parsed.scheme != "https" or parsed.hostname != "mp.weixin.qq.com":
+        raise ArticleError("只支持 https://mp.weixin.qq.com 的公众号文章链接。")
+    if parsed.path != "/s" and not parsed.path.startswith("/s/"):
+        raise ArticleError("链接不是公众号文章地址（应为 /s/... 或 /s?...）。")
     return url.strip()
 
 
@@ -91,6 +97,8 @@ def http_get(url: str, timeout: int, referer: Optional[str] = None) -> "tuple[by
                 data = gzip.decompress(data)
             return data, response.headers.get("Content-Type", "")
     except HTTPError as exc:
+        if exc.code in {403, 429}:
+            raise BlockedError(f"网页请求被微信限制（HTTP {exc.code}）。") from exc
         raise ArticleError(f"网页请求失败（HTTP {exc.code}）。") from exc
     except URLError as exc:
         raise ArticleError(f"网页连接失败：{exc.reason}") from exc
@@ -102,7 +110,7 @@ def fetch_static(url: str, timeout: int) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# CDP fallback (talks to the web-access proxy over plain HTTP)
+# Optional CDP fallback (talks to a compatible local proxy over plain HTTP)
 # --------------------------------------------------------------------------- #
 def cdp_available(timeout: int = 3) -> bool:
     """The proxy answers /targets with 200 only when Chrome debugging is live."""
@@ -199,7 +207,16 @@ def publish_time(raw_html: str, soup: BeautifulSoup) -> str:
     ):
         match = re.search(pattern, raw_html)
         if match:
-            return clean_text(match.group(1))
+            value = clean_text(match.group(1))
+            if re.fullmatch(r"\d{10}", value):
+                try:
+                    china_tz = timezone(timedelta(hours=8))
+                    return datetime.fromtimestamp(int(value), tz=china_tz).strftime(
+                        "%Y-%m-%d %H:%M:%S"
+                    )
+                except (OSError, OverflowError, ValueError):
+                    pass
+            return value
     return ""
 
 
@@ -245,6 +262,8 @@ def extract_article(text: str, source_url: str) -> "tuple[dict, BeautifulSoup, T
         page_text = clean_text(soup.get_text(" ", strip=True))
         if any(marker in page_text for marker in BLOCK_MARKERS):
             raise BlockedError("微信要求验证，静态请求被拦截。")
+        if "JsDecode(" in text or meta_content(soup, "og:title"):
+            raise BlockedError("静态页面未包含正文，需要使用浏览器渲染。")
         raise ArticleError("未找到公众号正文（#js_content），链接可能失效或页面结构已变化。")
 
     title = first_text(soup, ["#activity-name .js_title_inner", "#activity-name"]) or meta_content(
@@ -475,7 +494,10 @@ def main() -> int:
         return 0
     except BlockedError as exc:
         print(f"读取失败：{exc}", file=sys.stderr)
-        print("提示：请启动 web-access CDP 代理并登录微信，或让我改用浏览器读取。", file=sys.stderr)
+        print(
+            "提示：可配置 WECHAT_ARTICLE_CDP_PROXY 后重试，或让 Codex 使用 Browser/Chrome 读取。",
+            file=sys.stderr,
+        )
         return 4
     except ArticleError as exc:
         print(f"读取失败：{exc}", file=sys.stderr)

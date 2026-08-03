@@ -1,0 +1,4 @@
+interface:
+  display_name: "微信公众号文章读取器"
+  short_description: "读取公众号文章并提取正文、元数据和图片到 Markdown"
+  default_prompt: "使用 $wechat-article-reader 读取并总结这个微信公众号文章链接。"
